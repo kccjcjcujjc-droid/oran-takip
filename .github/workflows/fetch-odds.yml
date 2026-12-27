@@ -1,0 +1,74 @@
+name: Fetch Odds
+
+on:
+  schedule:
+    - cron: "0 9,15,21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Fetch soccer odds and save snapshot
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+        run: |
+          mkdir -p data
+          curl -sf "https://api.the-odds-api.com/v4/sports/soccer_epl/odds/?apiKey=${ODDS_API_KEY}&regions=eu&markets=h2h,totals&oddsFormat=decimal" -o /tmp/raw_odds.json
+          python3 - <<'EOF'
+          import json, os
+          from datetime import datetime, timezone
+
+          path = "data/odds.json"
+          if os.path.exists(path):
+              with open(path, "r", encoding="utf-8") as f:
+                  store = json.load(f)
+          else:
+              store = {"updated_at": None, "matches": {}}
+
+          with open("/tmp/raw_odds.json", "r", encoding="utf-8") as f:
+              raw = json.load(f)
+
+          now = datetime.now(timezone.utc).isoformat()
+          for m in raw:
+              mid = m["id"]
+              entry = store["matches"].setdefault(mid, {
+                  "home": m.get("home_team"),
+                  "away": m.get("away_team"),
+                  "commence_time": m.get("commence_time"),
+                  "history": []
+              })
+              bookmakers = m.get("bookmakers") or []
+              totals_over = None
+              for b in bookmakers:
+                  for mk in b.get("markets", []):
+                      if mk.get("key") == "totals":
+                          for oc in mk.get("outcomes", []):
+                              if oc.get("name") == "Over":
+                                  totals_over = oc.get("price")
+                                  break
+                      if totals_over is not None:
+                          break
+                  if totals_over is not None:
+                      break
+              if totals_over is not None:
+                  entry["history"].append({"ts": now, "over": totals_over})
+
+          store["updated_at"] = now
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(store, f, ensure_ascii=False, indent=2)
+          EOF
+
+      - name: Commit updated odds
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/odds.json
+          git diff --staged --quiet || git commit -m "Update odds snapshot"
+          git push
